@@ -5,6 +5,31 @@ const express = require('express');
 const words = require('./words');
 const axios = require('axios');
 const cors = require('cors');
+
+// Validate word list on startup
+function validateWordList() {
+  const validWords = words.filter(word => 
+    typeof word === 'string' && 
+    word.length === 6 && 
+    /^[a-zA-Z]+$/.test(word)
+  );
+  
+  const invalidWords = words.filter(word => 
+    !(typeof word === 'string' && 
+    word.length === 6 && 
+    /^[a-zA-Z]+$/.test(word))
+  );
+  
+  if (invalidWords.length > 0) {
+    console.warn(`Found ${invalidWords.length} invalid words:`, invalidWords);
+  }
+  
+  console.log(`Word list validated: ${validWords.length} valid 6-letter words`);
+  return validWords;
+}
+
+// Validate words on startup
+const validWords = validateWordList();
 const app = express();
 const port = 3001;
 
@@ -89,6 +114,7 @@ app.get('/api/word-of-the-day', (req, res) => {
   const { userId } = req.query;
   const today = new Date().toISOString().slice(0, 10); // YYYY-MM-DD
 
+  // Check if user already has a game for today
   const gameStatesPath = './gameStates.json';
   let gameStates = [];
   try {
@@ -96,6 +122,7 @@ app.get('/api/word-of-the-day', (req, res) => {
     gameStates = JSON.parse(data);
   } catch (error) {
     console.error('Error reading gameStates.json:', error);
+    gameStates = [];
   }
 
   const gameState = gameStates.find(
@@ -106,6 +133,7 @@ app.get('/api/word-of-the-day', (req, res) => {
     return res.json({ word: gameState.solution, gameState });
   }
 
+  // Calculate day of year for consistent word selection
   const now = new Date();
   const istOffset = 330; // 5.5 hours in minutes
   const istTime = new Date(now.getTime() + (istOffset * 60 * 1000));
@@ -114,6 +142,7 @@ app.get('/api/word-of-the-day', (req, res) => {
   const oneDay = 1000 * 60 * 60 * 24;
   const dayOfYear = Math.floor(diff / oneDay);
 
+  // Get used words to avoid repetition
   const usedWordsPath = './usedWords.json';
   let usedWords = [];
   try {
@@ -121,39 +150,56 @@ app.get('/api/word-of-the-day', (req, res) => {
     usedWords = JSON.parse(data);
   } catch (error) {
     console.error('Error reading usedWords.json:', error);
+    usedWords = [];
   }
 
-  const shuffledWords = seededShuffle(words.slice(), dayOfYear); // Shuffle words based on dayOfYear
+  // Use pre-validated words for efficiency
+  if (validWords.length === 0) {
+    console.error('No valid 6-letter words found in word list');
+    return res.status(500).json({ error: 'No valid words available' });
+  }
 
+  // Shuffle words based on day of year for consistent daily selection
+  const shuffledWords = seededShuffle(validWords.slice(), dayOfYear);
+  
   let word = '';
   let foundWord = false;
   let startIndex = dayOfYear % shuffledWords.length;
 
+  // Find first unused word starting from the calculated index
   for (let i = 0; i < shuffledWords.length; i++) {
     const currentIndex = (startIndex + i) % shuffledWords.length;
     const candidateWord = shuffledWords[currentIndex];
 
-    if (candidateWord.length === 6 && !usedWords.includes(candidateWord)) {
+    if (!usedWords.includes(candidateWord)) {
       word = candidateWord;
       foundWord = true;
       break;
     }
   }
 
+  // If all words have been used, reset the used words list
   if (!foundWord) {
-    // All 6-letter words have been used, and usedWords is not cleared automatically.
-    // The game will now fall back to a default word.
-    console.error('All 6-letter words used. Falling back to default word.');
-    word = 'random'; // Fallback if no 6-letter words exist at all
+    console.log('All words have been used, resetting used words list');
+    usedWords = [];
+    word = shuffledWords[startIndex]; // Use the word for today's date
+    foundWord = true;
   }
 
+  // Update used words list
   if (foundWord) {
     usedWords.push(word);
     try {
       fs.writeFileSync(usedWordsPath, JSON.stringify(usedWords, null, 2), 'utf8');
+      console.log(`Selected word for ${today}: ${word}`);
     } catch (error) {
       console.error('Error writing usedWords.json:', error);
+      // Continue even if we can't save the used words
     }
+  } else {
+    // Fallback word if something goes wrong
+    console.error('Failed to select a word, using fallback');
+    word = 'random';
   }
 
   res.json({ word });
@@ -263,10 +309,63 @@ app.get('/api/game-state', (req, res) => {
   }
 });
 
+app.post('/api/save-game', (req, res) => {
+  const { userId, solution, guesses, gameStatus } = req.body;
+  const today = new Date().toISOString().slice(0, 10); // YYYY-MM-DD
+
+  const gameStatesPath = './gameStates.json';
+  let gameStates = [];
+  try {
+    const data = fs.readFileSync(gameStatesPath, 'utf8');
+    gameStates = JSON.parse(data);
+  } catch (error) {
+    console.error('Error reading gameStates.json:', error);
+    gameStates = [];
+  }
+
+  // Remove existing game state for this user and date
+  gameStates = gameStates.filter(game => !(game.userId === userId && game.date === today));
+
+  // Add new game state
+  const newGameState = {
+    userId,
+    date: today,
+    solution,
+    guesses,
+    gameStatus,
+    webhookTriggered: false,
+    timestamp: new Date().toISOString()
+  };
+
+  gameStates.push(newGameState);
+
+  try {
+    fs.writeFileSync(gameStatesPath, JSON.stringify(gameStates, null, 2), 'utf8');
+    res.status(200).send('Game state saved successfully');
+  } catch (error) {
+    console.error('Error writing gameStates.json:', error);
+    res.status(500).send('Error saving game state');
+  }
+});
+
 app.post('/api/validate-word', async (req, res) => {
   const { word } = req.body;
+  
+  // Basic validation
+  if (!word || typeof word !== 'string') {
+    return res.status(400).json({ valid: false, error: 'Invalid word format' });
+  }
+  
+  if (word.length !== 6) {
+    return res.json({ valid: false, error: 'Word must be exactly 6 letters' });
+  }
+  
+  if (!/^[a-zA-Z]+$/.test(word)) {
+    return res.json({ valid: false, error: 'Word must contain only letters' });
+  }
+
   try {
-    const response = await axios.get(`https://api.dictionaryapi.dev/api/v2/entries/en/${word}`);
+    const response = await axios.get(`https://api.dictionaryapi.dev/api/v2/entries/en/${word.toLowerCase()}`);
     if (response.status === 200) {
       res.json({ valid: true });
     } else {
@@ -277,7 +376,12 @@ app.post('/api/validate-word', async (req, res) => {
       res.json({ valid: false });
     } else {
       console.error('Error validating word:', error);
-      res.status(500).send('Error validating word');
+      // Fallback to local validation if external API fails
+      if (words.includes(word.toLowerCase())) {
+        res.json({ valid: true });
+      } else {
+        res.status(500).json({ valid: false, error: 'Word validation service unavailable' });
+      }
     }
   }
 });
@@ -288,4 +392,6 @@ app.get('/', (req, res) => {
 
 app.listen(port, () => {
   console.log(`Server listening at http://localhost:${port}`);
+  console.log(`Word list loaded: ${validWords.length} valid words`);
+  console.log(`Server started at ${new Date().toISOString()}`);
 });
